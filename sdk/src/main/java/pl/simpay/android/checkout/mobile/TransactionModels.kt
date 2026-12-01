@@ -123,7 +123,7 @@ data class CreateTransactionRequest(
         require(amount >= BigDecimal.ONE) { "amount must be at least 1" }
         require(currency.isNotBlank()) { "currency must not be blank" }
         require(description == null || description.length <= 64) { "description max length is 64" }
-        require(control == null || control.length <= 255) { "control max length is 255" }
+        require(control == null || control.length <= 128) { "control max length is 128" }
 
         if (directChannel != null) {
             require(directChannel.isNotBlank()) { "directChannel must not be blank" }

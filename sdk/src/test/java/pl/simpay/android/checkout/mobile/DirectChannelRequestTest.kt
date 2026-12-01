@@ -135,5 +135,23 @@ class DirectChannelRequestTest {
 
         assertTrue(failure is IllegalArgumentException)
     }
-}
 
+    @Test
+    fun `control is limited to 128 characters like the api`() {
+        fun order(control: String) = TransactionOrder(
+            amount = BigDecimal("1.00"),
+            control = control,
+            customerEmail = "payer@example.com"
+        )
+        fun transaction(control: String) = CreateTransactionRequest(
+            amount = BigDecimal("1.00"),
+            currency = "PLN",
+            control = control
+        )
+
+        order("c".repeat(128))
+        transaction("c".repeat(128))
+        assertTrue(runCatching { order("c".repeat(129)) }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { transaction("c".repeat(129)) }.exceptionOrNull() is IllegalArgumentException)
+    }
+}

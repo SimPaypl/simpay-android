@@ -40,7 +40,7 @@ data class TransactionOrder(
         require(amount >= BigDecimal.ONE) { "amount must be at least 1" }
         require(customerEmail.isNotBlank()) { "customerEmail must not be blank" }
         require(description == null || description.length <= 64) { "description max length is 64" }
-        require(control == null || control.length <= 255) { "control max length is 255" }
+        require(control == null || control.length <= 128) { "control max length is 128" }
         require(
             customerCountryCode == null || COUNTRY_CODE_PATTERN.matches(customerCountryCode)
         ) {
