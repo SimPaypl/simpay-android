@@ -111,7 +111,13 @@ private fun CartScreen(activity: FragmentActivity, modifier: Modifier = Modifier
                 .height(52.dp),
             onClick = {
                 message = null
-                DemoCheckout.present(activity) { outcome -> message = describe(outcome) }
+                DemoCheckout.present(
+                    activity = activity,
+                    onResult = { outcome -> message = describe(outcome) },
+                    onServerConfirmation = { confirmation ->
+                        message = listOfNotNull(message, describe(confirmation)).joinToString("\n")
+                    }
+                )
             }
         ) {
             Text("Zapłać ${DemoCart.formattedAmount()}")
@@ -135,5 +141,11 @@ private fun describe(outcome: CheckoutResult): String = when (outcome) {
     is CheckoutResult.Pending -> "Płatność w toku. Czekamy na potwierdzenie."
     is CheckoutResult.Failed -> "Płatność nie powiodła się. Spróbuj ponownie."
     CheckoutResult.Cancelled -> "Płatność anulowana."
+}
+
+/** The backend's verdict, from the verified SimPay notification. */
+private fun describe(confirmation: ServerConfirmation): String = when (confirmation) {
+    ServerConfirmation.Paid -> "Sklep potwierdził płatność. Zamówienie opłacone."
+    ServerConfirmation.NotYet -> "Sklep nie ma jeszcze potwierdzenia. Zamówienie czeka na płatność."
 }
 

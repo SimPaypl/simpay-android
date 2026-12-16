@@ -66,13 +66,12 @@ val checkout = SimPayMobileCheckout(
         serviceId = "a1b2c3d4",           
         merchantDisplayName = "Example Store"
     ),
-    sessionProvider = object : MobileSessionProvider {
-        override suspend fun provideSession(): MobileSdkSession =
-            merchantBackend.createMobileSdkSession()   // never the API key here
-    }
+    // Asks your backend for a session for this order; the API key stays on the server.
+    sessionProvider = BackendSessionProvider(backend, orderId)
 )
 
-checkout.present(activity, order) { result ->
+// transactionOrder: amount, currency and control = orderId, as your backend set them
+checkout.present(activity, transactionOrder) { result ->
     when (result) {
         is CheckoutResult.Succeeded -> // transaction_paid — still confirm via webhook
         is CheckoutResult.Pending   -> // outcome open, never treat as paid
@@ -85,6 +84,11 @@ checkout.present(activity, order) { result ->
 The API address is fixed to `https://api.simpay.pl` and the header is always
 `Bearer <token>` with the full `mobsdk_` prefix. An integrator supplies only the service
 id, the display name and a session provider.
+
+A runnable server and client for that provider live in this repository:
+[`examples/merchant-backend`](examples/merchant-backend) (Node.js, with a local SimPay
+stub) and `app/src/main/java/pl/simpay/android/demo/backend/`. See
+[INTEGRATION.md, section 4](INTEGRATION.md#4-supplying-the-session).
 
 ---
 
@@ -178,32 +182,56 @@ in `CheckoutResult.Failed.message` for logging. If the host app limits packaged 
 
 ## 5. Demo app
 
-The whole integration is `DemoCheckout.present`.
+The whole integration is `DemoCheckout.present`. It runs in one of three modes, chosen
+by `local.properties` (git-ignored):
 
-It runs offline by default on `FakeMobileSdkApi`. To drive a debug build against the
-real API, add to `local.properties` (git-ignored):
+| Mode | `local.properties` | Session from | Builds |
+| --- | --- | --- | --- |
+| offline (default) | nothing | `FakeMobileSdkApi`, no network | all |
+| **backend** | `demo.backendUrl`, `demo.backendUserToken` | your backend | all |
+| API key | `simpay.serviceId`, `simpay.apiKey`, `simpay.payerIp` | the app itself | debug only |
 
-```properties
-simpay.serviceId=...
-simpay.apiKey=...
-simpay.payerIp=...
+### Backend mode on the emulator, no SimPay account needed
+
+```zsh
+cd examples/merchant-backend && npm ci && npm start   # merchant :8080, SimPay stub :8081
 ```
 
-All three are required; with any missing the demo stays offline. Release builds ignore
-them entirely. Real-API runs also need the panel prepared — see
+```properties
+demo.backendUrl=http://10.0.2.2:8080
+demo.backendUserToken=demo-user-token-not-a-secret
+# debug only: SDK talks to the stub instead of api.simpay.pl
+demo.simpayBaseUrl=http://10.0.2.2:8081
+```
+
+The app creates the order on the backend, pays it through the stub, and then shows what
+the **backend** decided from the verified notification. In the stub, any BLIK code pays
+and `000000` is rejected; see the [backend README](examples/merchant-backend/README.md).
+Plain HTTP to `10.0.2.2` is allowed in debug builds only.
+
+Without `demo.simpayBaseUrl` the SDK talks to the real API, so the backend has to run in
+real mode. Real-API runs also need the panel prepared, see
 [section 1](#1-before-you-start-the-merchant-panel).
 
-> The fake API is demo-only. The SDK never falls back to it, so a successful fake run
-> does not prove a working integration.
+### The merchant API key never reaches a release build
+
+The `simpay.*` values become `BuildConfig` fields of the **debug** build type only; a
+release `BuildConfig` has no field for them. CI builds the release APK with a fake key
+in `local.properties` and fails if the key or the field shows up in it.
+
+> The fake API and the stub are demo-only. The SDK never falls back to them, so a
+> successful run does not prove a working integration.
 
 ---
 
 ## 6. Development
 
 ```zsh
-./gradlew :app:installDebug          # run the demo
-./gradlew :sdk:testDebugUnitTest     # unit tests
-./gradlew :sdk:lintRelease           # lint
+./gradlew :app:installDebug                      # run the demo
+./gradlew :sdk:testDebugUnitTest                 # SDK unit tests
+./gradlew :app:testDebugUnitTest                 # demo backend client tests
+./gradlew :sdk:lintRelease                       # lint
+(cd examples/merchant-backend && npm run check)  # backend example
 ```
 
 ---

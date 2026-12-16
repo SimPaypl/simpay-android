@@ -1,0 +1,29 @@
+{
+  "name": "simpay-mobile-merchant-backend-example",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Example merchant backend for the SimPay Android SDK: issues short lived mobile sessions and verifies IPN",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "start:real": "tsx --env-file=.env src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm run test"
+  },
+  "dependencies": {
+    "@simpay/typescript": "1.0.5"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.4.6",
+    "@types/node": "22.20.8",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.0"
+  }
+}

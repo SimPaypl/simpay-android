@@ -1,0 +1,3 @@
+node_modules/
+# Real credentials. Never commit; see .env.example.
+.env
