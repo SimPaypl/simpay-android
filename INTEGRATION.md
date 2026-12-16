@@ -111,74 +111,95 @@ app: anyone can read it out of the APK and use it to create transactions and ord
 refunds. The SDK therefore provides no implementation that takes an API key - your
 backend exchanges the key for a short lived token (~15 minutes).
 
+This repository has a complete, runnable pair to copy from:
+
+| Side | Where | What it does |
+| --- | --- | --- |
+| server | [`examples/merchant-backend`](examples/merchant-backend) | creates the order, issues the session, verifies the IPN |
+| app | `app/src/main/java/pl/simpay/android/demo/backend/` | `MerchantBackendClient` and `BackendSessionProvider` |
+
+The provider asks your backend for a session **for one order**; the backend checks that
+the order belongs to the logged in user and is still unpaid before calling SimPay:
+
 ```kotlin
 class BackendSessionProvider(
-    private val client: MyBackendClient
+    private val client: MerchantBackendClient,
+    private val orderId: String
 ) : MobileSessionProvider {
 
-    override suspend fun provideSession(): MobileSdkSession {
-        // The backend calls POST /payment/{serviceId}/mobile-sdk/session with the API key
-        // and returns the token plus the payer IP it observed on that request.
-        val response = client.createPaymentSession()
-
-        return MobileSdkSession(
-            token = response.token,          // full value, including the "mobsdk_" prefix
-            expiresAt = response.expiresAt,
-            payerIp = response.callerIp      // required by direct channels such as BLIK
-        )
-    }
+    // Called again when the token expires mid-checkout: every call is a fresh token.
+    override suspend fun provideSession(): MobileSdkSession = client.createMobileSession(orderId)
 }
 ```
 
-`payerIp` must be the **public** address seen by the backend. A device cannot determine
-its own public IP, and a local interface address is rejected by the API.
+```kotlin
+// MerchantBackendClient.createMobileSession, simplified:
+MobileSdkSession(
+    token = json.getString("token"),          // full value, including the "mobsdk_" prefix
+    expiresAt = json.optString("expiresAt"),  // from the SimPay response
+    payerIp = json.getString("payerIp")       // the address the backend saw on this request
+)
+```
 
-### Trying it without a backend
+`payerIp` must be the **public** address seen by the backend: the SimPay response does
+not contain it, a device cannot determine its own public IP, and a local interface
+address is rejected by the API. Behind a reverse proxy, the backend may read
+`X-Forwarded-For` only from proxies it trusts - see the backend README.
 
-Two options, both debug-only:
+### Trying it without a SimPay account
 
+- Run the example backend with its **local SimPay stub** (`npm start` in
+  `examples/merchant-backend`) and point the demo at it - see
+  [README, section 5](README.md#5-demo-app). The whole flow, IPN included, runs on your
+  machine without credentials or money.
 - Copy `app/src/debug/java/pl/simpay/android/demo/debug/DebugApiKeySessionProvider.kt`
-  from this repository into your own `src/debug` source set. It lives there on purpose,
-  so it cannot reach a release build.
+  into your own `src/debug` source set to call the real API without a backend. It
+  lives there on purpose, so it cannot reach a release build - and keep the key out of
+  `defaultConfig`, or it lands in the release APK anyway.
 - Or skip the network entirely with `SimPayMobileCheckout.withApi(configuration, fake)`,
   passing your own `SimPayMobileApi`. See `FakeMobileSdkApi` in the demo.
 
-A successful fake run proves the UI works, nothing more.
+A successful fake or stub run proves your code works, not that the service is set up.
 
 ---
 
 ## 5. Presenting the sheet
 
-```kotlin
-private val checkout = SimPayMobileCheckout(
-    configuration = SimPayMobileConfiguration(
-        serviceId = "a1b2c3d4",              // from the merchant panel
-        merchantDisplayName = "My Shop"      // shown on the sheet
-    ),
-    sessionProvider = BackendSessionProvider(client)
-)
+The order comes from your backend, so the amount and the order id are the server's:
 
-private fun pay() {
-    val order = TransactionOrder(
-        amount = BigDecimal("49.99"),        // at least 1
-        currency = "PLN",
-        description = "Wireless headphones", // max 64 characters
-        control = "order-2451",              // your order id, max 255
-        customerEmail = "buyer@example.com", // required by direct channels
-        customerCountryCode = "PL",          // derived from the currency when omitted
+```kotlin
+private fun pay() = lifecycleScope.launch {
+    val order = backend.createOrder(productId = "headphones")   // price set by the server
+
+    val checkout = SimPayMobileCheckout(
+        configuration = SimPayMobileConfiguration(
+            serviceId = order.serviceId,         // from the merchant panel, via the backend
+            merchantDisplayName = "My Shop"      // shown on the sheet
+        ),
+        sessionProvider = BackendSessionProvider(backend, order.orderId)
+    )
+
+    val payment = TransactionOrder(
+        amount = order.amount,                   // at least 1
+        currency = order.currency,
+        description = order.description,        // max 64 characters
+        control = order.orderId,                 // your order id, max 128; the IPN carries it back
+        customerEmail = order.customerEmail,     // required by direct channels
+        customerCountryCode = "PL",              // derived from the currency when omitted
         returns = TransactionReturns(
             success = "myapp://payment-return?result=success",
             failure = "myapp://payment-return?result=failure"
         )
     )
 
-    checkout.present(this, order) { result ->
+    checkout.present(this@CheckoutActivity, payment) { result ->
         when (result) {
-            is CheckoutResult.Succeeded -> showThankYou()
+            is CheckoutResult.Succeeded -> showWaitingForConfirmation()
             is CheckoutResult.Pending   -> showPendingNotice()
             is CheckoutResult.Failed    -> showRetry()
             CheckoutResult.Cancelled    -> Unit
         }
+        // Then ask the backend (GET /orders/{id}) - only its answer means "paid".
     }
 }
 ```

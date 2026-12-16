@@ -6,11 +6,13 @@ plugins {
 }
 
 /**
- * Optional credentials for running the demo against the real API.
+ * Optional demo settings, kept in `local.properties` (git-ignored) instead of on screen,
+ * so the demo screen stays a plain shop. With none of them the demo runs fully offline.
  *
- * Kept in `local.properties` (git-ignored) instead of on screen, so the demo screen
- * stays a plain shop. When any of them is missing the demo runs fully offline.
- *
+ * - `demo.backendUrl`, `demo.backendUserToken`: backend mode, the way a real app works.
+ * - `demo.simpayBaseUrl`: debug only, points the SDK at the local SimPay stub.
+ * - `simpay.serviceId`, `simpay.apiKey`, `simpay.payerIp`: debug only, session created
+ *   in the app with the merchant API key.
  */
 val demoProperties: Provider<Properties> = providers
     .fileContents(rootProject.layout.projectDirectory.file("local.properties"))
@@ -20,6 +22,10 @@ val demoProperties: Provider<Properties> = providers
 
 fun demoProperty(name: String): String =
     demoProperties.get().getProperty(name).orEmpty()
+
+/** A Java string literal for buildConfigField. */
+fun javaString(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
     namespace = "pl.simpay.android.demo"
@@ -37,12 +43,22 @@ android {
         versionName = "1.0"
 
 
-        buildConfigField("String", "SIMPAY_SERVICE_ID", "\"${demoProperty("simpay.serviceId")}\"")
-        buildConfigField("String", "SIMPAY_API_KEY", "\"${demoProperty("simpay.apiKey")}\"")
-        buildConfigField("String", "SIMPAY_PAYER_IP", "\"${demoProperty("simpay.payerIp")}\"")
+        // Backend mode. Neither is a merchant secret: the URL is public, and the user
+        // token stands in for the login of your own app.
+        buildConfigField("String", "DEMO_BACKEND_URL", javaString(demoProperty("demo.backendUrl")))
+        buildConfigField("String", "DEMO_BACKEND_USER_TOKEN", javaString(demoProperty("demo.backendUserToken")))
     }
 
     buildTypes {
+        debug {
+            // Declared for debug only: a release BuildConfig has no field the merchant API
+            // key could be compiled into, whatever local.properties holds. CI checks the
+            // release APK for it.
+            buildConfigField("String", "SIMPAY_SERVICE_ID", javaString(demoProperty("simpay.serviceId")))
+            buildConfigField("String", "SIMPAY_API_KEY", javaString(demoProperty("simpay.apiKey")))
+            buildConfigField("String", "SIMPAY_PAYER_IP", javaString(demoProperty("simpay.payerIp")))
+            buildConfigField("String", "DEMO_SIMPAY_BASE_URL", javaString(demoProperty("demo.simpayBaseUrl")))
+        }
         release {
             optimization {
                 enable = false
@@ -71,7 +87,10 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation("androidx.fragment:fragment-ktx:1.8.9")
     implementation(libs.androidx.lifecycle.runtime.ktx)
-    // No test dependencies: the demo carries no tests of its own, the SDK is covered by
-    // its own unit tests.
     debugImplementation(libs.androidx.compose.ui.tooling)
+
+    // The demo tests only its backend client; the SDK has its own unit tests.
+    testImplementation(libs.junit)
+    testImplementation("org.json:json:20231013")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
 }

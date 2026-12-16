@@ -28,6 +28,8 @@ class DebugApiKeySessionProvider(
     private val baseUrl: String,
     private val serviceId: String,
     private val apiKey: String,
+    /** Public payer IP to report; with a backend it is the address the backend saw. */
+    private val payerIp: String? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : MobileSessionProvider {
 
@@ -71,7 +73,8 @@ class DebugApiKeySessionProvider(
 
             MobileSdkSession(
                 token = data.optString("token"),
-                expiresAt = data.optString("expires_at").takeIf { it.isNotBlank() }
+                expiresAt = data.optString("expires_at").takeIf { it.isNotBlank() },
+                payerIp = payerIp
             )
         } finally {
             connection.disconnect()
