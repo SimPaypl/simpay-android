@@ -67,5 +67,9 @@
     <string name="simpay_action_done">Gotowe</string>
     <string name="simpay_action_try_again">Spróbuj ponownie</string>
 
+    <string name="simpay_restore_missing_title">Nie udało się wznowić płatności</string>
+    <string name="simpay_restore_missing_detail">Aplikacja została zamknięta w trakcie płatności. Sprawdź status zamówienia w sklepie, zanim zapłacisz ponownie.</string>
+    <string name="simpay_action_back_to_payment">Wróć do płatności</string>
+    <string name="simpay_checking_status_detail">Jeśli płatność nie została dokończona, możesz do niej wrócić. Zamknięcie okna nie anuluje płatności.</string>
 </resources>
 

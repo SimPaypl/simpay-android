@@ -26,6 +26,12 @@ internal sealed interface MobileCheckoutState {
 
     data object LoadingChannels : MobileCheckoutState
 
+    /**
+     * Restored after process death with no transaction and no creation in flight: there
+     * is nothing to check, so the sheet closes and reports the current result.
+     */
+    data object NothingToResume : MobileCheckoutState
+
     data class Channels(
         val channels: List<PaymentChannel>
     ) : MobileCheckoutState
@@ -59,7 +65,13 @@ internal sealed interface MobileCheckoutState {
 
     data class CheckingStatus(
         val transactionId: TransactionId,
-        val lastRawStatus: String? = null
+        val lastRawStatus: String? = null,
+        /**
+         * Page of a redirect payment the payer can go back to, so nobody waits out the
+         * polling budget after closing the tab by mistake. Reopening it continues the
+         * same transaction; null for BLIK.
+         */
+        val paymentPageUrl: String? = null
     ) : MobileCheckoutState
 
     data class Succeeded(

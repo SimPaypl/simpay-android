@@ -94,9 +94,10 @@ Tabs), Lifecycle, Material and coroutines arrive at runtime.
 
 ## 3. The activity has to be a `FragmentActivity`
 
-The sheet keeps its state in a `ViewModel` and the transaction id in saved state, so it
-survives a rotation and a process death. `ComponentActivity` alone is not enough;
-`AppCompatActivity` already qualifies.
+The sheet keeps its state in a `ViewModel` and the transaction id in saved state. That is
+what lets it survive a rotation, and - together with `restore`, see
+[section 6](#6-rotation-and-process-death) - a process death. `ComponentActivity` alone
+is not enough; `AppCompatActivity` already qualifies.
 
 ```kotlin
 class CheckoutActivity : FragmentActivity() { /* ... */ }
@@ -211,7 +212,59 @@ private fun pay() = lifecycleScope.launch {
 
 ---
 
-## 6. Coming back from the browser
+## 6. Rotation and process death
+
+While the payer is in the bank or the browser, Android may kill your app's process.
+When they come back, Android recreates the activity and the sheet - but the API, the
+session provider and your result callback lived only in memory and are gone. The SDK
+never stores them, nor the API key, tokens or the BLIK code.
+
+So call `restore` in `onCreate` of the activity that calls `present`, **every time**,
+after `super.onCreate`:
+
+```kotlin
+override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+
+    // Null when no sheet is shown; `control` is the order id you passed to present().
+    SimPayMobileCheckout.presentedCheckout(this)?.let { presented ->
+        val orderId = presented.control ?: return@let
+        val checkout = SimPayMobileCheckout(
+            configuration = SimPayMobileConfiguration(serviceId, "My Shop"),
+            sessionProvider = BackendSessionProvider(backend, orderId)
+        )
+        checkout.restore(this) { result -> handleResult(result) }
+    }
+}
+```
+
+`serviceId` is public; keep it yourself (for example in `onSaveInstanceState`) so the
+checkout can be rebuilt without waiting for the network.
+
+What the payer and your callback get after a restart:
+
+| Where the process died | What the SDK does | Result |
+| --- | --- | --- |
+| after the transaction was created (bank, browser, BLIK confirmation) | fetches a fresh session and checks **the same** transaction; no new transaction, no BLIK code sent again | `Succeeded`, `Failed` or `Pending`, as usual |
+| while the transaction was being created | nothing: the transaction may or may not exist | `Failed(error = Indeterminate, transactionId = null)` - check the order on your backend before offering another payment |
+| before anything was created | closes the sheet | `Cancelled` |
+| `restore` was not called | tells the payer the payment could not be resumed and logs a warning (tag `SimPayCheckout`) | none - the result cannot be delivered |
+
+While the status of a redirect payment is being checked, the payer can tap **Return to
+payment** - the same transaction's page, never a new payment - or **Close**, which reports
+`Pending`. To make that work after a restart, saved state also keeps the payment page
+link. BLIK gets neither button.
+
+After a rotation the sheet keeps running and `restore` only swaps in the new callback.
+`restore` may also be called later than `onCreate`; until then the sheet waits.
+
+Your backend and the IPN still decide whether the order is paid. Test it on a device:
+start a redirect payment, run `adb shell am kill <your.package>` while the browser is in
+front, and go back to the app.
+
+---
+
+## 7. Coming back from the browser
 
 Redirect channels open a Custom Tab. Without the activity below the payer stays in the
 browser after paying.
@@ -252,7 +305,7 @@ by itself - the SDK always re-reads the transaction status.
 
 ---
 
-## 7. Checklist
+## 8. Checklist
 
 | # | Step | How you know it worked |
 |---|---|---|
@@ -263,10 +316,11 @@ by itself - the SDK always re-reads the transaction status.
 | 5 | Session provider returns a token | the sheet lists payment channels |
 | 6 | `payerIp` present | BLIK does not fail with `MissingPayerIp` |
 | 7 | Backend verifies the webhook | only then are goods released |
+| 8 | `restore` called in `onCreate` | after `adb shell am kill` in the browser, the sheet comes back and reports a result |
 
 ---
 
-## 8. When something fails
+## 9. When something fails
 
 The sheet shows the payer a localised message, while the technical reason travels in
 `CheckoutResult.Failed.error` and `.message`. Log those two in debug builds; without

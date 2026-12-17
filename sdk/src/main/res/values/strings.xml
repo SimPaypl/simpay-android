@@ -69,5 +69,9 @@
     <string name="simpay_action_done">Done</string>
     <string name="simpay_action_try_again">Try again</string>
 
+    <string name="simpay_restore_missing_title">We could not resume this payment</string>
+    <string name="simpay_restore_missing_detail">The app was closed during the payment. Check the order status in the store before paying again.</string>
+    <string name="simpay_action_back_to_payment">Return to payment</string>
+    <string name="simpay_checking_status_detail">If you did not finish paying, you can return to the payment page. Closing this window does not cancel the payment.</string>
 </resources>
 

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -23,12 +24,14 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import pl.simpay.android.R
 import pl.simpay.android.checkout.mobile.BlikCode
 import pl.simpay.android.checkout.mobile.CheckoutResult
 import pl.simpay.android.checkout.mobile.MobileCheckoutError
 import pl.simpay.android.checkout.mobile.PaymentChannel
+import pl.simpay.android.checkout.mobile.TransactionOrder
 import pl.simpay.android.checkout.mobile.internal.flow.BlikEntryError
 import pl.simpay.android.checkout.mobile.internal.flow.BlikLevel0
 import pl.simpay.android.checkout.mobile.internal.flow.MobileCheckoutRegistry
@@ -40,20 +43,43 @@ import pl.simpay.android.checkout.mobile.internal.flow.MobileCheckoutViewModel
  *
  * Built with plain Android views so an integrating app is never forced to use Compose.
  * Returning from the browser always leads to a status check, never to a success state.
+ *
+ * After process death Android recreates this fragment while the registry is empty. The
+ * sheet then waits for `SimPayMobileCheckout.restore` to supply the API and the result
+ * receiver, and only then creates its ViewModel. Until that happens no code touches the
+ * ViewModel, and if it never happens the payer is told the payment could not be resumed.
  */
 internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
 
     companion object {
+        private const val TAG = "SimPayCheckout"
         private const val ARG_CHECKOUT_ID = "checkout_id"
+        private const val ARG_AMOUNT = "amount"
+        private const val ARG_CURRENCY = "currency"
+        private const val ARG_CONTROL = "control"
 
-        fun newInstance(checkoutId: String): SimPayCheckoutSheetFragment =
+        /**
+         * Arguments survive process death, so they carry only what the restored sheet
+         * shows or what the integrator needs to rebuild its checkout: the amount, the
+         * currency and the merchant reference. No payer data and nothing secret.
+         */
+        fun newInstance(checkoutId: String, order: TransactionOrder): SimPayCheckoutSheetFragment =
             SimPayCheckoutSheetFragment().apply {
-                arguments = bundleOf(ARG_CHECKOUT_ID to checkoutId)
+                arguments = bundleOf(
+                    ARG_CHECKOUT_ID to checkoutId,
+                    ARG_AMOUNT to order.amount.toPlainString(),
+                    ARG_CURRENCY to order.currency,
+                    ARG_CONTROL to order.control
+                )
             }
     }
 
     private lateinit var checkoutId: String
-    private lateinit var viewModel: MobileCheckoutViewModel
+
+    /** Null until the API and the result receiver are known; see the class comment. */
+    private var viewModel: MobileCheckoutViewModel? = null
+    private var stateJob: Job? = null
+    private var awaitingRestore = false
 
     private lateinit var amountLabel: TextView
     private lateinit var merchantLabel: TextView
@@ -68,11 +94,41 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
 
         checkoutId = requireArguments().getString(ARG_CHECKOUT_ID).orEmpty()
         val pendingCheckout = MobileCheckoutRegistry.find(checkoutId)
-        if (pendingCheckout == null) {
-            dismissAllowingStateLoss()
+        when {
+            pendingCheckout != null -> attach(pendingCheckout)
+
+            // Not recreated and not presented through the SDK: there is nothing to show.
+            savedInstanceState == null -> dismissAllowingStateLoss()
+
+            // Recreated after process death; the activity supplies the rest in onCreate.
+            else -> awaitingRestore = true
+        }
+    }
+
+    /** Arguments are readable before onCreate, which `restore` relies on. */
+    fun checkoutIdArgument(): String? = arguments?.getString(ARG_CHECKOUT_ID)
+
+    fun controlArgument(): String? = arguments?.getString(ARG_CONTROL)
+
+    /** Called by `SimPayMobileCheckout.restore` once the registry holds this checkout. */
+    fun onCheckoutRestored() {
+        val pendingCheckout = MobileCheckoutRegistry.find(checkoutIdArgument().orEmpty()) ?: return
+        // Before onCreate the fragment attaches itself there; nothing to do yet.
+        if (!this::checkoutId.isInitialized) {
             return
         }
+        attach(pendingCheckout)
+        if (view != null) {
+            merchantLabel.text = pendingCheckout.merchantDisplayName
+            observeState()
+        }
+    }
 
+    private fun attach(pendingCheckout: MobileCheckoutRegistry.PendingCheckout) {
+        if (viewModel != null) {
+            return
+        }
+        awaitingRestore = false
         viewModel = ViewModelProvider(
             this,
             MobileCheckoutViewModel.factory(
@@ -85,6 +141,19 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
         )[MobileCheckoutViewModel::class.java]
     }
 
+    private fun observeState() {
+        val model = viewModel ?: return
+        if (stateJob != null) {
+            return
+        }
+        stateJob = viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                model.controller.state.collect(::render)
+            }
+        }
+        model.controller.loadChannelsIfNeeded()
+    }
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -94,13 +163,16 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        viewLifecycleOwner.lifecycleScope.launch {
-            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.controller.state.collect(::render)
-            }
+        if (viewModel != null) {
+            observeState()
+        } else {
+            renderStatus(requireContext(), getString(R.string.simpay_checking_status), showProgress = true)
         }
+    }
 
-        viewModel.controller.loadChannelsIfNeeded()
+    override fun onDestroyView() {
+        stateJob = null
+        super.onDestroyView()
     }
 
     override fun onStart() {
@@ -133,13 +205,42 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
     override fun onResume() {
         super.onResume()
 
+        val controller = viewModel?.controller
+        if (controller == null) {
+            // The activity's onCreate has run, so `restore` was not called there.
+            if (awaitingRestore) {
+                renderRestoreMissing()
+            }
+            return
+        }
+
         if (redirectLaunched) {
             // Coming back from the browser proves nothing; always verify the status.
             redirectLaunched = false
-            viewModel.controller.onReturnedFromBrowser()
+            controller.onReturnedFromBrowser()
         } else {
-            viewModel.controller.resumeStatusCheckIfNeeded()
+            controller.resumeStatusCheckIfNeeded()
         }
+    }
+
+    /**
+     * The sheet survived process death but the integrator never reconnected it, so no
+     * one can receive a result. Said out loud, both to the payer and in the log, rather
+     * than closing silently as if nothing had happened.
+     */
+    private fun renderRestoreMissing() {
+        Log.w(
+            TAG,
+            "Checkout sheet recreated after process death, but SimPayMobileCheckout.restore() " +
+                "was not called in onCreate. The result of this payment cannot be delivered."
+        )
+        contentContainer.removeAllViews()
+        renderTerminal(
+            requireContext(),
+            title = getString(R.string.simpay_restore_missing_title),
+            detail = getString(R.string.simpay_restore_missing_detail),
+            color = SheetStyle.TEXT_PRIMARY
+        )
     }
 
     override fun onCancel(dialog: DialogInterface) {
@@ -180,10 +281,14 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
         }
 
         amountLabel = TextView(context).apply {
-            val order = pendingCheckout?.order
-            text = order?.let {
-                AmountFormatter.format(context, it.amount, it.currency)
-            }.orEmpty()
+            // Taken from the arguments, which also survive process death.
+            val amount = arguments?.getString(ARG_AMOUNT)?.toBigDecimalOrNull()
+            val currency = arguments?.getString(ARG_CURRENCY)
+            text = if (amount != null && currency != null) {
+                AmountFormatter.format(context, amount, currency)
+            } else {
+                ""
+            }
             setTextColor(SheetStyle.TEXT_PRIMARY)
             textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
@@ -271,6 +376,12 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
         blikInput = null
 
         when (state) {
+            MobileCheckoutState.NothingToResume -> {
+                // Restored with nothing started: nothing to show, report and close.
+                finishWithCurrentResult()
+                dismissAllowingStateLoss()
+            }
+
             MobileCheckoutState.LoadingChannels ->
                 renderStatus(context, getString(R.string.simpay_loading_channels), showProgress = true)
 
@@ -297,8 +408,7 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
                 launchRedirect(state.redirectUrl)
             }
 
-            is MobileCheckoutState.CheckingStatus ->
-                renderStatus(context, getString(R.string.simpay_checking_status), showProgress = true)
+            is MobileCheckoutState.CheckingStatus -> renderCheckingStatus(context, state)
 
             is MobileCheckoutState.Succeeded -> renderSuccess(context)
 
@@ -330,9 +440,9 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
 
             is MobileCheckoutState.Failed -> renderFailure(context, state)
         }
-
-        viewModel.rememberTransaction()
     }
+
+    private fun requireController() = checkNotNull(viewModel).controller
 
 
     private fun renderChannels(context: android.content.Context, channels: List<PaymentChannel>) {
@@ -341,7 +451,7 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
             contentContainer.addView(SheetViews.spacer(context, 12))
             contentContainer.addView(
                 SheetViews.secondaryButton(context, getString(R.string.simpay_action_try_again)).apply {
-                    setOnClickListener { viewModel.controller.loadChannels(force = true) }
+                    setOnClickListener { requireController().loadChannels(force = true) }
                 }
             )
             return
@@ -380,7 +490,7 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
 
             row.setOnClickListener {
                 // Controller ignores repeated selections while work is in flight.
-                viewModel.controller.selectChannel(channel)
+                requireController().selectChannel(channel)
             }
             contentContainer.addView(row)
         }
@@ -450,7 +560,7 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
         contentContainer.addView(SheetViews.spacer(context, 16))
         payButton.setOnClickListener {
             SheetViews.setButtonEnabled(context, payButton, false)
-            viewModel.controller.submitBlikCode(input.text?.toString().orEmpty())
+            requireController().submitBlikCode(input.text?.toString().orEmpty())
         }
         contentContainer.addView(
             payButton,
@@ -497,6 +607,55 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
             block.addView(SheetViews.body(context, it).apply { gravity = Gravity.CENTER })
         }
         contentContainer.addView(block)
+    }
+
+    /**
+     * Status check after a redirect payment, with a way out of the polling wait.
+     *
+     * "Return to payment" reopens the page of the same transaction, so it can never
+     * start a second payment. "Close" reports the payment as pending, not cancelled:
+     * the bank may still complete it. BLIK has no page and gets neither button, which
+     * also keeps its confirmation screen free of extra actions.
+     */
+    private fun renderCheckingStatus(
+        context: android.content.Context,
+        state: MobileCheckoutState.CheckingStatus
+    ) {
+        val pageUrl = state.paymentPageUrl
+        if (pageUrl == null) {
+            renderStatus(context, getString(R.string.simpay_checking_status), showProgress = true)
+            return
+        }
+
+        renderStatus(
+            context,
+            getString(R.string.simpay_checking_status),
+            showProgress = true,
+            detail = getString(R.string.simpay_checking_status_detail)
+        )
+        contentContainer.addView(SheetViews.spacer(context, 8))
+        contentContainer.addView(
+            SheetViews.primaryButton(context, getString(R.string.simpay_action_back_to_payment)).apply {
+                setOnClickListener { launchRedirect(pageUrl) }
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        contentContainer.addView(SheetViews.spacer(context, 8))
+        contentContainer.addView(
+            SheetViews.secondaryButton(context, getString(R.string.simpay_action_close)).apply {
+                setOnClickListener {
+                    finishWithCurrentResult()
+                    dismissAllowingStateLoss()
+                }
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
     }
 
     private fun renderSuccess(context: android.content.Context) {
@@ -585,7 +744,7 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
         if (state.retryable && state.transactionId == null) {
             contentContainer.addView(
                 SheetViews.primaryButton(context, getString(R.string.simpay_action_try_again)).apply {
-                    setOnClickListener { viewModel.controller.loadChannels(force = true) }
+                    setOnClickListener { requireController().loadChannels(force = true) }
                 },
                 LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -648,7 +807,7 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
                 finishWith(
                     CheckoutResult.Failed(
                         error = MobileCheckoutError.BrowserUnavailable,
-                        transactionId = viewModel.controller.transactionId,
+                        transactionId = requireController().transactionId,
                         message = "No browser available"
                     )
                 )
@@ -658,7 +817,15 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
     }
 
     private fun finishWithCurrentResult() {
-        finishWith(viewModel.controller.currentResult())
+        val controller = viewModel?.controller
+        if (controller == null) {
+            if (!finished && awaitingRestore) {
+                finished = true
+                Log.w(TAG, "Checkout sheet closed without restore(); its result was not delivered.")
+            }
+            return
+        }
+        finishWith(controller.currentResult())
     }
 
     private fun finishWith(result: CheckoutResult) {
@@ -666,7 +833,9 @@ internal class SimPayCheckoutSheetFragment : BottomSheetDialogFragment() {
             return
         }
         finished = true
-        MobileCheckoutRegistry.finish(checkoutId, result)
+        if (!MobileCheckoutRegistry.finish(checkoutId, result)) {
+            Log.w(TAG, "No receiver for the checkout result; call SimPayMobileCheckout.restore() in onCreate.")
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 package pl.simpay.android.demo
 
+import android.os.Bundle
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
@@ -88,13 +89,85 @@ object DemoCheckout {
             return
         }
 
-        val apiKeyCheckout = DemoSessionProviders.apiKeyCheckout(MERCHANT_NAME)
-        val checkout = apiKeyCheckout ?: SimPayMobileCheckout.withApi(
+        localCheckout().present(activity, localOrder(), onResult)
+    }
+
+    /**
+     * Reconnects a sheet that Android recreated, after a rotation or after the process
+     * was killed while the payer was in the bank or the browser. Called from
+     * `onCreate` every time; does nothing when no sheet is shown.
+     *
+     * The SDK keeps no API key, token or callback across process death, so the app
+     * builds the same checkout again and hands over a new result receiver.
+     */
+    fun restore(
+        activity: FragmentActivity,
+        savedInstanceState: Bundle?,
+        onResult: (CheckoutResult) -> Unit,
+        onServerConfirmation: (ServerConfirmation) -> Unit = {}
+    ) {
+        val presented = SimPayMobileCheckout.presentedCheckout(activity) ?: return
+
+        if (BuildConfig.DEMO_BACKEND_URL.isBlank()) {
+            localCheckout().restore(activity, onResult)
+            return
+        }
+
+        // The order id travels in `control`; the service id is public and kept by the
+        // app itself, so the session provider can be rebuilt without a network call.
+        val orderId = presented.control
+        val serviceId = savedInstanceState?.getString(KEY_SERVICE_ID)
+        if (orderId == null || serviceId == null) {
+            return
+        }
+        lastServiceId = serviceId
+        val client = backendClient()
+        backendCheckout(client, serviceId, orderId)
+            .restore(activity, withServerConfirmation(activity, client, orderId, onResult, onServerConfirmation))
+    }
+
+    /** Keeps the public service id of the order being paid, for [restore]. */
+    fun saveState(outState: Bundle) {
+        lastServiceId?.let { outState.putString(KEY_SERVICE_ID, it) }
+    }
+
+    private var lastServiceId: String? = null
+
+    private fun localCheckout(): SimPayMobileCheckout =
+        DemoSessionProviders.apiKeyCheckout(MERCHANT_NAME) ?: SimPayMobileCheckout.withApi(
             // Explicit substitution of the API; the SDK never falls back to a fake itself.
             DemoSessionProviders.configuration(serviceId = "00000000", merchantDisplayName = MERCHANT_NAME),
             FakeMobileSdkApi()
         )
-        checkout.present(activity, localOrder(), onResult)
+
+    private fun backendClient() = MerchantBackendClient(
+        baseUrl = BuildConfig.DEMO_BACKEND_URL,
+        userToken = BuildConfig.DEMO_BACKEND_USER_TOKEN
+    )
+
+    private fun backendCheckout(
+        client: MerchantBackendClient,
+        serviceId: String,
+        orderId: String
+    ) = SimPayMobileCheckout(
+        configuration = DemoSessionProviders.configuration(serviceId, MERCHANT_NAME),
+        sessionProvider = BackendSessionProvider(client, orderId)
+    )
+
+    /** Passes the sheet's result on, then asks the backend, whose answer is the one that counts. */
+    private fun withServerConfirmation(
+        activity: FragmentActivity,
+        client: MerchantBackendClient,
+        orderId: String,
+        onResult: (CheckoutResult) -> Unit,
+        onServerConfirmation: (ServerConfirmation) -> Unit
+    ): (CheckoutResult) -> Unit = { result ->
+        onResult(result)
+        if (result != CheckoutResult.Cancelled) {
+            activity.lifecycleScope.launch {
+                onServerConfirmation(awaitServerConfirmation(client, orderId))
+            }
+        }
     }
 
     private fun presentWithBackend(
@@ -102,10 +175,7 @@ object DemoCheckout {
         onResult: (CheckoutResult) -> Unit,
         onServerConfirmation: (ServerConfirmation) -> Unit
     ) {
-        val client = MerchantBackendClient(
-            baseUrl = BuildConfig.DEMO_BACKEND_URL,
-            userToken = BuildConfig.DEMO_BACKEND_USER_TOKEN
-        )
+        val client = backendClient()
 
         activity.lifecycleScope.launch {
             // 1. The backend creates the order and fixes its price.
@@ -117,20 +187,15 @@ object DemoCheckout {
             }
 
             // 2. The SDK asks the backend for a session for this order whenever it needs one.
-            val checkout = SimPayMobileCheckout(
-                configuration = DemoSessionProviders.configuration(order.serviceId, MERCHANT_NAME),
-                sessionProvider = BackendSessionProvider(client, order.orderId)
-            )
+            lastServiceId = order.serviceId
+            val checkout = backendCheckout(client, order.serviceId, order.orderId)
 
-            checkout.present(activity, order.toTransactionOrder()) { result ->
-                onResult(result)
-                if (result != CheckoutResult.Cancelled) {
-                    // 3. Only the backend, after the verified notification, says "paid".
-                    activity.lifecycleScope.launch {
-                        onServerConfirmation(awaitServerConfirmation(client, order.orderId))
-                    }
-                }
-            }
+            // 3. Only the backend, after the verified notification, says "paid".
+            checkout.present(
+                activity,
+                order.toTransactionOrder(),
+                withServerConfirmation(activity, client, order.orderId, onResult, onServerConfirmation)
+            )
         }
     }
 
@@ -177,6 +242,7 @@ object DemoCheckout {
         returns = returns
     )
 
+    private const val KEY_SERVICE_ID = "demo_service_id"
     private const val CONFIRMATION_ATTEMPTS = 15
     private const val CONFIRMATION_INTERVAL_MS = 2_000L
 }

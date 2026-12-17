@@ -8,15 +8,17 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Holds non-parcelable collaborators of an in-flight mobile checkout.
  *
- * Entries live only while the sheet is presented. Nothing here is persisted, so no
- * token or order data survives the process.
+ * Entries live only in memory, so no token, API key, order data or callback survives
+ * the process. After process death the registry is empty and the integrator supplies
+ * the API and the result receiver again through `SimPayMobileCheckout.restore`.
  */
 internal object MobileCheckoutRegistry {
 
     /** Everything the sheet needs that cannot be passed through a Bundle. */
     data class PendingCheckout(
         val api: SimPayMobileApi,
-        val order: TransactionOrder,
+        /** Null for a checkout restored after process death, which never creates. */
+        val order: TransactionOrder?,
         val merchantDisplayName: String,
         val callback: (CheckoutResult) -> Unit
     )
@@ -30,7 +32,14 @@ internal object MobileCheckoutRegistry {
     fun find(checkoutId: String): PendingCheckout? = pendingCheckouts[checkoutId]
 
     /** Removes the entry and reports the result exactly once. */
-    fun finish(checkoutId: String, result: CheckoutResult) {
-        pendingCheckouts.remove(checkoutId)?.callback?.invoke(result)
+    fun finish(checkoutId: String, result: CheckoutResult): Boolean {
+        val pending = pendingCheckouts.remove(checkoutId) ?: return false
+        pending.callback(result)
+        return true
+    }
+
+    /** Simulates the empty registry of a restarted process. Tests only. */
+    internal fun clear() {
+        pendingCheckouts.clear()
     }
 }

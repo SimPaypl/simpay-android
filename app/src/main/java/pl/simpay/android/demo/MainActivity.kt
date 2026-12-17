@@ -20,16 +20,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import pl.simpay.android.checkout.mobile.CheckoutResult
+import pl.simpay.android.checkout.mobile.MobileCheckoutError
 import pl.simpay.android.demo.ui.theme.SimPayAndroidSDKTheme
 
 /**
@@ -40,24 +38,66 @@ import pl.simpay.android.demo.ui.theme.SimPayAndroidSDKTheme
  */
 class MainActivity : FragmentActivity() {
 
+    /** Outcome text, kept here so a sheet reconnected in onCreate can write to it. */
+    private val message = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        message.value = savedInstanceState?.getString(KEY_MESSAGE)
+
+        // A sheet recreated after rotation or process death needs a new result receiver.
+        DemoCheckout.restore(
+            activity = this,
+            savedInstanceState = savedInstanceState,
+            onResult = ::showResult,
+            onServerConfirmation = ::showServerConfirmation
+        )
+
         setContent {
             SimPayAndroidSDKTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
                     CartScreen(
-                        activity = this,
+                        message = message.value,
+                        onPay = {
+                            message.value = null
+                            DemoCheckout.present(
+                                activity = this,
+                                onResult = ::showResult,
+                                onServerConfirmation = ::showServerConfirmation
+                            )
+                        },
                         modifier = Modifier.padding(padding)
                     )
                 }
             }
         }
     }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        message.value?.let { outState.putString(KEY_MESSAGE, it) }
+        DemoCheckout.saveState(outState)
+    }
+
+    private fun showResult(outcome: CheckoutResult) {
+        message.value = describe(outcome)
+    }
+
+    private fun showServerConfirmation(confirmation: ServerConfirmation) {
+        message.value = listOfNotNull(message.value, describe(confirmation)).joinToString("\n")
+    }
+
+    private companion object {
+        const val KEY_MESSAGE = "demo_message"
+    }
 }
 
 @Composable
-private fun CartScreen(activity: FragmentActivity, modifier: Modifier = Modifier) {
-    var message by rememberSaveable { mutableStateOf<String?>(null) }
+private fun CartScreen(
+    message: String?,
+    onPay: () -> Unit,
+    modifier: Modifier = Modifier
+) {
 
     Column(
         modifier = modifier
@@ -109,16 +149,7 @@ private fun CartScreen(activity: FragmentActivity, modifier: Modifier = Modifier
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp),
-            onClick = {
-                message = null
-                DemoCheckout.present(
-                    activity = activity,
-                    onResult = { outcome -> message = describe(outcome) },
-                    onServerConfirmation = { confirmation ->
-                        message = listOfNotNull(message, describe(confirmation)).joinToString("\n")
-                    }
-                )
-            }
+            onClick = onPay
         ) {
             Text("Zapłać ${DemoCart.formattedAmount()}")
         }
@@ -139,7 +170,12 @@ private fun CartScreen(activity: FragmentActivity, modifier: Modifier = Modifier
 private fun describe(outcome: CheckoutResult): String = when (outcome) {
     is CheckoutResult.Succeeded -> "Płatność zakończona. Sklep potwierdzi zamówienie."
     is CheckoutResult.Pending -> "Płatność w toku. Czekamy na potwierdzenie."
-    is CheckoutResult.Failed -> "Płatność nie powiodła się. Spróbuj ponownie."
+    is CheckoutResult.Failed -> if (outcome.error == MobileCheckoutError.Indeterminate) {
+        // Never offer a retry here: the first payment may exist.
+        "Nie wiemy, czy płatność została utworzona. Sprawdź zamówienie, zanim zapłacisz ponownie."
+    } else {
+        "Płatność nie powiodła się. Spróbuj ponownie."
+    }
     CheckoutResult.Cancelled -> "Płatność anulowana."
 }
 
