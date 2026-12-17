@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "pl.simpay"
-version = "1.0.1"
+version = "1.0.2"
 
 android {
     namespace = "pl.simpay.android"
@@ -59,6 +59,11 @@ android {
         )
 
         abortOnError = true
+    }
+
+    // Robolectric runs the sheet's lifecycle tests on the JVM, with real resources.
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 
     compileOptions {
@@ -181,4 +186,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation("org.json:json:20231013")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("androidx.test:core:1.6.1")
 }

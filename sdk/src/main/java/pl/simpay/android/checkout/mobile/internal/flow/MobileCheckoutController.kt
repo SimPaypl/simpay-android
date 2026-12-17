@@ -35,6 +35,30 @@ internal fun interface TimeSource {
 }
 
 /**
+ * The only part of a checkout that survives process death.
+ *
+ * Holds identifiers and one flag, never the session, the API key, the order or the
+ * BLIK code. It is enough to tell the three cases apart after a restart: a transaction
+ * to re-check, a creation whose outcome is unknown, or nothing started at all.
+ */
+internal data class CheckoutRestorePoint(
+    /** Transaction whose status must be checked after a restart. */
+    val transactionId: TransactionId?,
+    /** Last transaction created, kept after a rejected BLIK code abandoned it. */
+    val lastTransactionId: TransactionId?,
+    /**
+     * `POST /transactions` was sent and its outcome is unknown: the transaction may or
+     * may not exist. A restart must never repeat the request.
+     */
+    val creationOutcomeUnknown: Boolean,
+    /**
+     * Gateway page of a redirect transaction, so the payer can return to the same
+     * payment. A payment link, not a credential; null for BLIK, which has no page.
+     */
+    val paymentPageUrl: String? = null
+)
+
+/**
  * Owns the whole checkout flow.
  *
  * Responsibilities kept here rather than in the UI:
@@ -43,7 +67,8 @@ internal fun interface TimeSource {
  */
 internal class MobileCheckoutController(
     private val api: SimPayMobileApi,
-    private val order: TransactionOrder,
+    /** Null only for a checkout restored after process death, which never creates. */
+    private val order: TransactionOrder?,
     private val scope: CoroutineScope,
     private val polling: PollingConfig = PollingConfig(),
     private val timeSource: TimeSource = TimeSource { System.currentTimeMillis() },
@@ -77,11 +102,73 @@ internal class MobileCheckoutController(
 
     private var redirectUrl: String? = null
 
+    /** Page the payer may reopen; set only for redirect channels, never for BLIK. */
+    private var paymentPageUrl: String? = null
+
+    /** Set while `POST /transactions` is in flight or ended with an unknown outcome. */
+    private var creationOutcomeUnknown = false
+
+    /**
+     * Receives every change of [restorePoint], synchronously and before any request it
+     * concerns is sent, so saved state never lags behind a request already on the wire.
+     */
+    var onRestorePointChanged: ((CheckoutRestorePoint) -> Unit)? = null
+
+    val restorePoint: CheckoutRestorePoint
+        get() = CheckoutRestorePoint(
+            transactionId = transactionId,
+            lastTransactionId = lastTransactionId,
+            creationOutcomeUnknown = creationOutcomeUnknown && transactionId == null,
+            paymentPageUrl = paymentPageUrl.takeIf { transactionId != null }
+        )
+
+    private fun publishRestorePoint() {
+        onRestorePointChanged?.invoke(restorePoint)
+    }
+
     /** Restores a known transaction, for example after process death. */
     fun restoreTransaction(id: TransactionId) {
         if (transactionId == null) {
             transactionId = id
             lastTransactionId = id
+            publishRestorePoint()
+        }
+    }
+
+    /**
+     * Continues a checkout after the process was killed.
+     *
+     * - A known transaction is re-checked with a fresh session: no new transaction and
+     *   no BLIK code is ever sent again.
+     * - A creation with an unknown outcome is reported as [MobileCheckoutError.Indeterminate]
+     *   and never retried, because the payer may already have a transaction.
+     * - When nothing was started the flow ends with [MobileCheckoutState.NothingToResume].
+     *
+     * The state is set synchronously, so a recreated sheet never starts loading channels.
+     */
+    fun resumeAfterProcessDeath(point: CheckoutRestorePoint) {
+        lastTransactionId = point.lastTransactionId ?: point.transactionId
+
+        val id = point.transactionId
+        when {
+            id != null -> {
+                paymentPageUrl = point.paymentPageUrl
+                restoreTransaction(id)
+                _state.value = MobileCheckoutState.CheckingStatus(id, paymentPageUrl = paymentPageUrl)
+                startPolling(id)
+            }
+
+            point.creationOutcomeUnknown -> {
+                creationOutcomeUnknown = true
+                _state.value = MobileCheckoutState.Failed(
+                    error = MobileCheckoutError.Indeterminate,
+                    message = "The app was closed before the outcome of creating the transaction was known",
+                    retryable = false
+                )
+                publishRestorePoint()
+            }
+
+            else -> _state.value = MobileCheckoutState.NothingToResume
         }
     }
 
@@ -162,9 +249,19 @@ internal class MobileCheckoutController(
         directChannel: String,
         blikCode: BlikCode? = null
     ): Boolean {
+        val order = order ?: run {
+            // A restored checkout has no order and must never create a transaction.
+            _state.value = MobileCheckoutState.Failed(
+                error = MobileCheckoutError.Internal,
+                message = "A restored checkout cannot create a transaction",
+                retryable = false
+            )
+            return false
+        }
+
         // Every channel offered by the sheet is created as a direct channel, so the API
         // requires the full payer context before anything is sent.
-        val customer = when (val payer = buildCustomer()) {
+        val customer = when (val payer = buildCustomer(order)) {
             is PayerData.Ready -> payer.customer
             is PayerData.Missing -> {
                 _state.value = MobileCheckoutState.Failed(
@@ -177,7 +274,12 @@ internal class MobileCheckoutController(
         }
 
         _state.value = MobileCheckoutState.CreatingTransaction(channel)
+        // Recorded before the request exists, so a restart can never repeat it.
+        creationOutcomeUnknown = true
+        publishRestorePoint()
+
         createJob = scope.launch {
+            var created = false
             runCatchingApi {
                 val request = CreateTransactionRequest(
                     amount = order.amount,
@@ -192,11 +294,21 @@ internal class MobileCheckoutController(
 
                 // Creating a transaction is not idempotent, so it is never retried
                 // automatically after an indeterminate failure.
-                val created = sessionHolder.withSession(retryAfterRefresh = false) { session ->
+                val transaction = sessionHolder.withSession(retryAfterRefresh = false) { session ->
                     api.createTransaction(session, request)
                 }
 
-                onTransactionCreated(channel, created, blikCode)
+                created = true
+                onTransactionCreated(channel, transaction, blikCode)
+            }
+
+            if (!created) {
+                // Only an explicit API answer proves that no transaction was created.
+                val failure = _state.value as? MobileCheckoutState.Failed
+                creationOutcomeUnknown = failure == null ||
+                    failure.error == MobileCheckoutError.Indeterminate ||
+                    failure.error == MobileCheckoutError.Internal
+                publishRestorePoint()
             }
         }
         return true
@@ -210,6 +322,8 @@ internal class MobileCheckoutController(
         transactionId = created.transactionId
         lastTransactionId = created.transactionId
         redirectUrl = created.redirectUrl
+        creationOutcomeUnknown = false
+        publishRestorePoint()
 
         if (BlikLevel0.supports(channel)) {
             if (blikCode != null) {
@@ -218,6 +332,8 @@ internal class MobileCheckoutController(
                 _state.value = MobileCheckoutState.EnteringBlikCode(channel, created.transactionId)
             }
         } else {
+            paymentPageUrl = created.redirectUrl
+            publishRestorePoint()
             _state.value = MobileCheckoutState.Redirecting(created.transactionId, created.redirectUrl)
         }
     }
@@ -289,6 +405,8 @@ internal class MobileCheckoutController(
         // The rejected transaction is abandoned; lastTransactionId still remembers it.
         transactionId = null
         redirectUrl = null
+        paymentPageUrl = null
+        publishRestorePoint()
         selectedChannel = channel
         blikRejections++
 
@@ -331,7 +449,7 @@ internal class MobileCheckoutController(
         if (_state.value is MobileCheckoutState.AwaitingBankConfirmation) {
             return
         }
-        _state.value = MobileCheckoutState.CheckingStatus(id, lastRaw)
+        _state.value = MobileCheckoutState.CheckingStatus(id, lastRaw, paymentPageUrl)
     }
 
     /** Resumes polling, for example when the app comes back to the foreground. */
@@ -453,7 +571,7 @@ internal class MobileCheckoutController(
         data class Missing(val error: MobileCheckoutError, val message: String) : PayerData
     }
 
-    private fun buildCustomer(): PayerData {
+    private fun buildCustomer(order: TransactionOrder): PayerData {
         val ip = sessionHolder.peek()?.payerIp ?: order.payerIpOverride
         // The SDK never invents an IP and never sends a local interface address.
         if (ip.isNullOrBlank()) {
@@ -485,6 +603,9 @@ internal class MobileCheckoutController(
     fun currentResult(): CheckoutResult = when (val state = _state.value) {
         is MobileCheckoutState.Succeeded -> CheckoutResult.Succeeded(state.transactionId, state.rawStatus)
         is MobileCheckoutState.Pending -> CheckoutResult.Pending(state.transactionId, state.rawStatus)
+        // Closed while still checking: open, never a success and never a cancellation.
+        is MobileCheckoutState.CheckingStatus ->
+            CheckoutResult.Pending(state.transactionId, state.lastRawStatus)
         is MobileCheckoutState.VerificationRequired ->
             CheckoutResult.Pending(state.transactionId, state.rawStatus)
 

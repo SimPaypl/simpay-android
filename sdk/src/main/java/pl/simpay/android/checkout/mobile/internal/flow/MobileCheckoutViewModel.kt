@@ -12,54 +12,73 @@ import pl.simpay.android.checkout.mobile.TransactionId
 import pl.simpay.android.checkout.mobile.TransactionOrder
 
 /**
- * Keeps the checkout alive across configuration changes and remembers the transaction
- * id across process death, so a known transaction can be re-checked with a new session.
+ * Keeps the checkout alive across configuration changes and keeps its
+ * [CheckoutRestorePoint] in saved state, so a restarted process can continue it.
+ *
+ * Saved state holds identifiers, one flag and the payment page link only. The session, the API key, the order
+ * and the result callback are supplied again by the integrator after a restart.
  */
 internal class MobileCheckoutViewModel(
     api: SimPayMobileApi,
-    order: TransactionOrder,
+    order: TransactionOrder?,
     userAgent: String,
-    private val savedState: SavedStateHandle
+    private val savedState: SavedStateHandle,
+    polling: PollingConfig = PollingConfig()
 ) : ViewModel() {
 
     val controller = MobileCheckoutController(
         api = api,
         order = order,
         scope = viewModelScope,
+        polling = polling,
         userAgent = userAgent
     )
 
     init {
-        // After process death the transaction id is the only thing worth restoring:
-        // the session is short lived and will be fetched again.
-        savedState.get<String>(KEY_TRANSACTION_ID)
-            ?.let(TransactionId::parseOrNull)
-            ?.let { restored ->
-                controller.restoreTransaction(restored)
-                controller.startPolling(restored)
-            }
+        val restored = readRestorePoint()
+        controller.onRestorePointChanged = ::writeRestorePoint
+
+        when {
+            restored != null -> controller.resumeAfterProcessDeath(restored)
+            // No order and nothing saved: the process died before anything was recorded.
+            order == null -> controller.resumeAfterProcessDeath(EMPTY)
+        }
     }
 
-    /**
-     * Must be called whenever a transaction becomes known, and also when it is dropped
-     * after a rejected BLIK code, so a restarted process never polls a transaction the
-     * flow has already abandoned.
-     */
-    fun rememberTransaction() {
-        val id = controller.transactionId
-        if (id == null) {
-            savedState.remove<String>(KEY_TRANSACTION_ID)
-        } else {
-            savedState[KEY_TRANSACTION_ID] = id.value
+    private fun readRestorePoint(): CheckoutRestorePoint? {
+        if (!savedState.contains(KEY_CREATION_UNKNOWN)) {
+            return null
         }
+        return CheckoutRestorePoint(
+            transactionId = TransactionId.parseOrNull(savedState[KEY_TRANSACTION_ID]),
+            lastTransactionId = TransactionId.parseOrNull(savedState[KEY_LAST_TRANSACTION_ID]),
+            creationOutcomeUnknown = savedState[KEY_CREATION_UNKNOWN] ?: false,
+            paymentPageUrl = savedState[KEY_PAYMENT_PAGE_URL]
+        )
+    }
+
+    private fun writeRestorePoint(point: CheckoutRestorePoint) {
+        savedState[KEY_TRANSACTION_ID] = point.transactionId?.value
+        savedState[KEY_LAST_TRANSACTION_ID] = point.lastTransactionId?.value
+        savedState[KEY_CREATION_UNKNOWN] = point.creationOutcomeUnknown
+        savedState[KEY_PAYMENT_PAGE_URL] = point.paymentPageUrl
     }
 
     companion object {
         private const val KEY_TRANSACTION_ID = "simpay_transaction_id"
+        private const val KEY_LAST_TRANSACTION_ID = "simpay_last_transaction_id"
+        private const val KEY_CREATION_UNKNOWN = "simpay_creation_unknown"
+        private const val KEY_PAYMENT_PAGE_URL = "simpay_payment_page_url"
+
+        private val EMPTY = CheckoutRestorePoint(
+            transactionId = null,
+            lastTransactionId = null,
+            creationOutcomeUnknown = false
+        )
 
         fun factory(
             api: SimPayMobileApi,
-            order: TransactionOrder,
+            order: TransactionOrder?,
             userAgent: String
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
@@ -73,4 +92,3 @@ internal class MobileCheckoutViewModel(
         }
     }
 }
-
