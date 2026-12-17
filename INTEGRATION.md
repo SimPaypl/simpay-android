@@ -78,7 +78,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("pl.simpay:checkout-android:1.0.1")
+    implementation("pl.simpay:checkout-android:1.0.2")
 }
 ```
 
